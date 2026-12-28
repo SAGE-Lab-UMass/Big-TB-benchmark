@@ -53,6 +53,7 @@ from tb_cnn_codebase import (  # noqa: E402
 
 
 DEFAULT_MODEL_FILENAME = "sd-cnn_model_lineage_holdout.h5"
+DEFAULT_BACKGROUND_FRACTION = 0.1
 ISONIAZID_OUTPUT_ALIASES = ("INH", "ISONIAZID")
 
 
@@ -595,7 +596,7 @@ def model_cache_signature(
         "explanation_shape": list(X_explanation.shape),
         "explanation_row_ids_sha256": _row_id_digest(explanation_row_ids),
         "feature_count": len(feature_names),
-        "background_fraction": float(config.get("shap_background_fraction", 0.2)),
+        "background_fraction": float(config.get("shap_background_fraction", DEFAULT_BACKGROUND_FRACTION)),
         "max_background": int(config.get("shap_max_background", 160)),
         "random_seed": int(config.get("random_seed", 42)),
         "save_shap_values": _as_bool(config.get("save_shap_values", False)),
@@ -790,7 +791,7 @@ def run(config: dict[str, Any], eligible_rows: pd.DataFrame, force: bool = False
     seed = int(config.get("random_seed", 42))
     _, explanation_indices = select_background_and_explanation(
         y,
-        float(config.get("shap_background_fraction", 0.2)),
+        float(config.get("shap_background_fraction", DEFAULT_BACKGROUND_FRACTION)),
         max_background,
         seed,
     )

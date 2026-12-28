@@ -24,11 +24,11 @@ has_neg_strand: true
 k_values: [1, 5, 10]
 top_n_positions: 100
 
-# Use the random-split method to select one fixed explainer per drug. Each
-# lineage background is then selected from that model's training manifest,
-# deduplicated, made disjoint from the explainer, and capped at 160 samples.
+# Set aside 10% of the deduplicated drug pool, capped at 160, to define the
+# complement used as the fixed explainer. Each lineage background is selected
+# from its manifest's training rows, disjoint from the explainer, and capped at 160.
 # Computation is batched to bound memory.
-shap_background_fraction: 0.2
+shap_background_fraction: 0.1
 shap_max_background: 160
 shap_batch_size: 128
 random_seed: 42

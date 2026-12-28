@@ -61,12 +61,12 @@ using the prefixes of the full maximum-score ranking. Each directory under
 The full ranking uses no importance-fraction cutoff. The runner recomputes
 older caches that lack `ranked_shap.csv`.
 
-The explainer cohort is selected once per drug from the deduplicated labelled
-data and reused for every eligible lineage. Each lineage background is selected
-only from that model's training rows in `split_manifest.csv`, deduplicated by
-genotype and phenotype, and made disjoint from the explainer by both row ID and
-genotype/phenotype signature. Background size is capped at 160 without a lower
-bound.
+The runner sets aside a phenotype-stratified 10% of the deduplicated labelled
+pool per drug, capped at 160. The remaining rows are the fixed explainer cohort
+for every eligible lineage. Each lineage background comes from that model's
+training rows in `split_manifest.csv`, deduplicated by genotype and phenotype
+and disjoint from the explainer by both row ID and genotype/phenotype signature.
+The lineage background is also capped at 160.
 
 Drug-level `explainer_samples.csv` and `sample_selection_summary.csv` files,
 plus per-lineage `background_samples.csv` files, record the exact selections.
