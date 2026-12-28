@@ -1,8 +1,7 @@
 """Run SD-CNN interpretability for every eligible lineage of one drug.
 
-This mirrors the random-split SHAP/MAP-MAR workflow.  Unlike random split, each
-held-out lineage is interpreted with the finalized model that generated that
-lineage's test predictions.
+Each held-out lineage is interpreted with its finalized model. Positions for
+each model are ranked by maximum absolute SHAP score across explained isolates.
 """
 
 from __future__ import annotations
@@ -66,7 +65,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Recompute SHAP summaries even when a matching cache exists",
+        help="Recompute SHAP rankings even when a matching cache exists",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--list-drugs", action="store_true", help="List drugs with eligible holdouts")
@@ -603,7 +602,7 @@ def model_cache_signature(
     }
 
 
-def compute_abs_shap_scores(
+def compute_max_abs_shap(
     model: Any,
     X_background: np.ndarray,
     X_explanation: np.ndarray,
@@ -611,8 +610,8 @@ def compute_abs_shap_scores(
     feature_names: list[str],
     output_dir: Path,
     config: dict[str, Any],
-) -> tuple[pd.Series, pd.Series]:
-    """Compute mean and maximum absolute collapsed SHAP scores across isolates."""
+) -> pd.Series:
+    """Compute maximum absolute collapsed SHAP scores across isolates."""
     batch_size = int(config.get("shap_batch_size", 128))
     if batch_size < 1:
         raise ValueError("shap_batch_size must be positive")
@@ -639,7 +638,6 @@ def compute_abs_shap_scores(
             shape=(len(X_explanation), len(feature_names)),
         )
 
-    absolute_sum = np.zeros(len(feature_names), dtype=np.float64)
     absolute_max = np.zeros(len(feature_names), dtype=np.float64)
     for start in range(0, len(X_explanation), batch_size):
         stop = min(start + batch_size, len(X_explanation))
@@ -647,7 +645,6 @@ def compute_abs_shap_scores(
         values = collapse_shap_values(
             explainer.shap_values(X_explanation[start:stop]), len(feature_names)
         )
-        absolute_sum += values.sum(axis=0)
         np.maximum(absolute_max, values.max(axis=0), out=absolute_max)
         if shap_memmap is not None:
             shap_memmap[start:stop] = values
@@ -658,43 +655,20 @@ def compute_abs_shap_scores(
     elif shap_path.exists():
         shap_path.unlink()
 
-    mean_abs = pd.Series(
-        absolute_sum / len(X_explanation),
-        index=feature_names,
-        name="mean_abs_shap",
-    ).sort_values(ascending=False)
-    max_abs = pd.Series(absolute_max, index=feature_names, name="max_abs_shap")
-    return mean_abs, max_abs
+    return pd.Series(absolute_max, index=feature_names, name="max_abs_shap")
 
 
-def rank_selected_features(
-    mean_abs_shap: pd.Series,
-    importance_fraction_threshold: float,
-    features_below_threshold: int,
-) -> list[str]:
-    """Apply the random-split 20%-plus-next-10 feature selection rule."""
-    total = float(mean_abs_shap.sum())
-    if total <= 0:
-        raise ValueError("All mean absolute SHAP values are zero")
-    above = mean_abs_shap / total > importance_fraction_threshold
-    selected = mean_abs_shap.index[above].tolist()
-    selected.extend(mean_abs_shap.index[~above][:features_below_threshold].tolist())
-    return [str(feature) for feature in selected]
+def save_shap_plot(ranked: pd.DataFrame, output_path: Path) -> None:
+    """Plot the top ten maximum absolute SHAP scores."""
+    top = ranked.head(10).iloc[::-1]
+    figure, axes = plt.subplots()
+    axes.barh(top["feature"], top["max_abs_shap"])
+    axes.set_xlabel("Maximum absolute SHAP score")
+    figure.savefig(output_path, bbox_inches="tight")
+    plt.close(figure)
 
 
-def save_shap_plot(mean_abs_shap: pd.Series, output_path: Path) -> None:
-    """Save the random-split-style SHAP importance bar plot."""
-    explanation = shap.Explanation(
-        values=mean_abs_shap.to_numpy(),
-        feature_names=mean_abs_shap.index.tolist(),
-    )
-    plt.figure()
-    shap.plots.bar(explanation, show=False)
-    plt.savefig(output_path, bbox_inches="tight")
-    plt.close()
-
-
-def load_or_compute_lineage_importance(
+def load_or_compute_lineage_ranking(
     model_path: Path,
     X_background: np.ndarray,
     background_row_ids: np.ndarray,
@@ -706,7 +680,7 @@ def load_or_compute_lineage_importance(
     output_dir: Path,
     config: dict[str, Any],
     force: bool,
-) -> pd.Series:
+) -> pd.DataFrame:
     signature = model_cache_signature(
         model_path,
         X_background,
@@ -718,21 +692,13 @@ def load_or_compute_lineage_importance(
     )
     signature["ranked_locus_lengths"] = locus_lengths
     signature_path = output_dir / "cache_metadata.json"
-    importance_path = output_dir / "mean_abs_shap.csv"
     ranking_path = output_dir / "ranked_shap.csv"
-    if (
-        not force
-        and signature_path.is_file()
-        and importance_path.is_file()
-        and ranking_path.is_file()
-    ):
+    if not force and signature_path.is_file() and ranking_path.is_file():
         with signature_path.open("r", encoding="utf-8") as handle:
             cached_signature = json.load(handle)
         if cached_signature == signature:
-            print(f"Loading matching SHAP summary cache from {importance_path}")
-            return pd.read_csv(importance_path, index_col="feature")[
-                "mean_abs_shap"
-            ].sort_values(ascending=False)
+            print(f"Loading matching SHAP ranking from {ranking_path}")
+            return pd.read_csv(ranking_path)
 
     model = models.load_model(
         model_path,
@@ -753,7 +719,7 @@ def load_or_compute_lineage_importance(
             f"{X_background.shape[1:]}"
         )
 
-    mean_abs, max_abs = compute_abs_shap_scores(
+    max_abs = compute_max_abs_shap(
         model,
         X_background,
         X_explanation,
@@ -762,7 +728,6 @@ def load_or_compute_lineage_importance(
         output_dir,
         config,
     )
-    mean_abs.rename_axis("feature").to_csv(importance_path)
     ranked = (
         max_abs.sort_values(ascending=False, kind="stable")
         .rename_axis("feature")
@@ -771,15 +736,15 @@ def load_or_compute_lineage_importance(
     ranked[["gene", "position"]] = ranked.pop("feature").str.rsplit("_", n=1, expand=True)
     ranked["position"] = ranked["position"].astype(int)
     valid = ranked["position"] < ranked["gene"].map(locus_lengths)
-    ranked.loc[valid, ["gene", "position", "max_abs_shap"]].to_csv(ranking_path, index=False)
-    save_shap_plot(mean_abs, output_dir / "shap_summary.png")
+    ranked = ranked.loc[valid, ["gene", "position", "max_abs_shap"]]
+    ranked.to_csv(ranking_path, index=False)
     with signature_path.open("w", encoding="utf-8") as handle:
         json.dump(signature, handle, indent=2, sort_keys=True)
         handle.write("\n")
     del model
     tf.keras.backend.clear_session()
     gc.collect()
-    return mean_abs
+    return ranked
 
 
 def resolve_inputs(config: dict[str, Any], eligible_rows: pd.DataFrame):
@@ -854,6 +819,9 @@ def run(config: dict[str, Any], eligible_rows: pd.DataFrame, force: bool = False
     print(f"{drug}: found {len(relevant)} resistant WHO features")
 
     k_values: Iterable[int] = config.get("k_values", K_VALUES)
+    top_n_positions = int(config.get("top_n_positions", 100))
+    if top_n_positions < 1:
+        raise ValueError("top_n_positions must be positive")
     lineage_rows: list[dict[str, Any]] = []
     selection_rows: list[dict[str, Any]] = []
     for lineage, model_path, split_manifest in eligible:
@@ -900,7 +868,7 @@ def run(config: dict[str, Any], eligible_rows: pd.DataFrame, force: bool = False
             f"{drug} lineage {lineage}: unique training background candidates = "
             f"{candidate_count}, selected = {len(X_background)}"
         )
-        mean_abs = load_or_compute_lineage_importance(
+        ranked = load_or_compute_lineage_ranking(
             model_path,
             X_background,
             background_row_ids,
@@ -913,15 +881,12 @@ def run(config: dict[str, Any], eligible_rows: pd.DataFrame, force: bool = False
             config,
             force,
         )
-        ranked = rank_selected_features(
-            mean_abs,
-            float(config.get("importance_fraction_threshold", 0.2)),
-            int(config.get("features_below_threshold", 10)),
-        )
-        pd.DataFrame({"feature": ranked}).to_csv(
+        ranked["feature"] = ranked["gene"] + "_" + ranked["position"].astype(str)
+        ranked[["feature"]].head(top_n_positions).to_csv(
             lineage_output / "selected_features.csv", index=False
         )
-        for metric_row in compute_map_mar_rows(ranked, relevant, k_values):
+        save_shap_plot(ranked, lineage_output / "shap_summary.png")
+        for metric_row in compute_map_mar_rows(ranked["feature"].tolist(), relevant, k_values):
             lineage_rows.append(
                 {"drug": drug, "heldout_lineage": lineage, **metric_row}
             )

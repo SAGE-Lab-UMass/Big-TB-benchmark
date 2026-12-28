@@ -19,11 +19,10 @@ drug_input_overrides:
 WHO_VCF_mapped_dir: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/vcf_who_mapped_data
 output_dir: ../outputs
 
-# Match the random-split feature mapping, ranking, and k values.
+# Use the same WHO mapping and k values with the maximum-score ranking.
 has_neg_strand: true
 k_values: [1, 5, 10]
-importance_fraction_threshold: 0.2
-features_below_threshold: 10
+top_n_positions: 100
 
 # Use the random-split method to select one fixed explainer per drug. Each
 # lineage background is then selected from that model's training manifest,
@@ -34,6 +33,5 @@ shap_max_background: 160
 shap_batch_size: 128
 random_seed: 42
 
-# Mean SHAP values and selected rankings are always saved. Full collapsed SHAP
-# matrices are optional because saving one for every lineage is very large.
+# Full position rankings are always saved. Per-isolate SHAP matrices are optional.
 save_shap_values: false
