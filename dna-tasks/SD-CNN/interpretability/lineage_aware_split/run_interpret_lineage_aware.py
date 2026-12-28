@@ -311,8 +311,8 @@ def _deduplicate_indices(
     return result
 
 
-def build_feature_names(frame: pd.DataFrame, drug: str) -> list[str]:
-    """Build names in the same locus order used by ``create_X``."""
+def build_feature_names(frame: pd.DataFrame, drug: str) -> tuple[list[str], dict[str, int]]:
+    """Build tensor feature names and record each unpadded locus length."""
     available = [column for column in frame.columns if column.endswith("_one_hot")]
     selected: list[str] = []
     for locus in DRUG_TO_LOCI[drug]:
@@ -321,12 +321,13 @@ def build_feature_names(frame: pd.DataFrame, drug: str) -> list[str]:
     if not selected:
         raise ValueError(f"No one-hot feature columns found for {drug}")
 
-    longest = max(frame.iloc[0][column].shape[0] for column in selected)
-    names: list[str] = []
-    for column in selected:
-        gene = column.replace("_one_hot", "").replace(".fasta", "")
-        names.extend(f"{gene}_{position}" for position in range(longest))
-    return names
+    locus_lengths = {
+        column.removesuffix("_one_hot").removesuffix(".fasta"): frame.iloc[0][column].shape[0]
+        for column in selected
+    }
+    longest = max(locus_lengths.values())
+    names = [f"{gene}_{position}" for gene in locus_lengths for position in range(longest)]
+    return names, locus_lengths
 
 
 def select_background_and_explanation(
@@ -602,7 +603,7 @@ def model_cache_signature(
     }
 
 
-def compute_mean_abs_shap(
+def compute_abs_shap_scores(
     model: Any,
     X_background: np.ndarray,
     X_explanation: np.ndarray,
@@ -610,8 +611,8 @@ def compute_mean_abs_shap(
     feature_names: list[str],
     output_dir: Path,
     config: dict[str, Any],
-) -> pd.Series:
-    """Compute mean absolute collapsed SHAP values in bounded-memory batches."""
+) -> tuple[pd.Series, pd.Series]:
+    """Compute mean and maximum absolute collapsed SHAP scores across isolates."""
     batch_size = int(config.get("shap_batch_size", 128))
     if batch_size < 1:
         raise ValueError("shap_batch_size must be positive")
@@ -639,6 +640,7 @@ def compute_mean_abs_shap(
         )
 
     absolute_sum = np.zeros(len(feature_names), dtype=np.float64)
+    absolute_max = np.zeros(len(feature_names), dtype=np.float64)
     for start in range(0, len(X_explanation), batch_size):
         stop = min(start + batch_size, len(X_explanation))
         print(f"  SHAP samples {start + 1}-{stop} of {len(X_explanation)}")
@@ -646,6 +648,7 @@ def compute_mean_abs_shap(
             explainer.shap_values(X_explanation[start:stop]), len(feature_names)
         )
         absolute_sum += values.sum(axis=0)
+        np.maximum(absolute_max, values.max(axis=0), out=absolute_max)
         if shap_memmap is not None:
             shap_memmap[start:stop] = values
 
@@ -655,11 +658,13 @@ def compute_mean_abs_shap(
     elif shap_path.exists():
         shap_path.unlink()
 
-    return pd.Series(
+    mean_abs = pd.Series(
         absolute_sum / len(X_explanation),
         index=feature_names,
         name="mean_abs_shap",
     ).sort_values(ascending=False)
+    max_abs = pd.Series(absolute_max, index=feature_names, name="max_abs_shap")
+    return mean_abs, max_abs
 
 
 def rank_selected_features(
@@ -697,6 +702,7 @@ def load_or_compute_lineage_importance(
     y_explanation: np.ndarray,
     explanation_row_ids: np.ndarray,
     feature_names: list[str],
+    locus_lengths: dict[str, int],
     output_dir: Path,
     config: dict[str, Any],
     force: bool,
@@ -710,9 +716,16 @@ def load_or_compute_lineage_importance(
         feature_names,
         config,
     )
+    signature["ranked_locus_lengths"] = locus_lengths
     signature_path = output_dir / "cache_metadata.json"
     importance_path = output_dir / "mean_abs_shap.csv"
-    if not force and signature_path.is_file() and importance_path.is_file():
+    ranking_path = output_dir / "ranked_shap.csv"
+    if (
+        not force
+        and signature_path.is_file()
+        and importance_path.is_file()
+        and ranking_path.is_file()
+    ):
         with signature_path.open("r", encoding="utf-8") as handle:
             cached_signature = json.load(handle)
         if cached_signature == signature:
@@ -740,7 +753,7 @@ def load_or_compute_lineage_importance(
             f"{X_background.shape[1:]}"
         )
 
-    mean_abs = compute_mean_abs_shap(
+    mean_abs, max_abs = compute_abs_shap_scores(
         model,
         X_background,
         X_explanation,
@@ -750,6 +763,15 @@ def load_or_compute_lineage_importance(
         config,
     )
     mean_abs.rename_axis("feature").to_csv(importance_path)
+    ranked = (
+        max_abs.sort_values(ascending=False, kind="stable")
+        .rename_axis("feature")
+        .reset_index()
+    )
+    ranked[["gene", "position"]] = ranked.pop("feature").str.rsplit("_", n=1, expand=True)
+    ranked["position"] = ranked["position"].astype(int)
+    valid = ranked["position"] < ranked["gene"].map(locus_lengths)
+    ranked.loc[valid, ["gene", "position", "max_abs_shap"]].to_csv(ranking_path, index=False)
     save_shap_plot(mean_abs, output_dir / "shap_summary.png")
     with signature_path.open("w", encoding="utf-8") as handle:
         json.dump(signature, handle, indent=2, sort_keys=True)
@@ -791,7 +813,7 @@ def run(config: dict[str, Any], eligible_rows: pd.DataFrame, force: bool = False
     X_full, y_full, full_row_ids, X, y, frame = load_and_filter_data(
         training_config, output_root / "dedup_geno_data"
     )
-    feature_names = build_feature_names(frame, drug)
+    feature_names, locus_lengths = build_feature_names(frame, drug)
     if X.shape[2] * X.shape[3] != len(feature_names):
         raise ValueError(
             f"Input has {X.shape[2] * X.shape[3]} flattened features but "
@@ -886,6 +908,7 @@ def run(config: dict[str, Any], eligible_rows: pd.DataFrame, force: bool = False
             y_explanation,
             explanation_row_ids,
             feature_names,
+            locus_lengths,
             lineage_output,
             config,
             force,

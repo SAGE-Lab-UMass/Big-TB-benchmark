@@ -49,9 +49,17 @@ For each drug the requested files are written below `outputs/map_mar/`:
 - `map_mar_<DRUG>_mean.csv`: mean metrics across eligible lineages for each k.
 
 The k values and metric definitions match random split: 1, 5, and 10, with
-`P@k`, `R@k`, `MAP@k`, and `Hits@k`. Per-lineage mean absolute SHAP values,
-selected features, and plots are stored under
-`outputs/shap_values/<DRUG>/heldout_lineage_<N>/`.
+`P@k`, `R@k`, `MAP@k`, and `Hits@k`. Each directory under
+`outputs/shap_values/<DRUG>/heldout_lineage_<N>/` contains:
+
+- `ranked_shap.csv`: every unpadded model position ranked by its maximum
+  absolute SHAP score across explained isolates, after collapsing the base
+  channels. The columns are `gene`, zero-based `position`, and `max_abs_shap`.
+- `mean_abs_shap.csv`, `selected_features.csv`, and the plot: the existing
+  mean-based scores and shortlist used for the original MAP/MAR analysis.
+
+The full ranking uses no importance-fraction cutoff. The runner computes both
+scores in the same SHAP pass and recomputes caches that lack the full ranking.
 
 The explainer cohort is selected once per drug from the deduplicated labelled
 data and reused for every eligible lineage. Each lineage background is selected
