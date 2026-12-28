@@ -1,0 +1,39 @@
+# One configuration serves every drug; use --drug or run_all_drugs.sh.
+drug: ISONIAZID
+
+training_output_dir: /project/pi_annagreen_umass_edu/saishradha/Data-Curation-for-MTB/dna-tasks/SD-CNN/model_training/training_output/lineage_aware_split
+eligibility_file: /project/pi_annagreen_umass_edu/saishradha/Data-Curation-for-MTB/dna-tasks/SD-CNN/model_training/training_output/lineage_aware_split/all_drugs_split_counts.csv
+training_config_dir: ../../parameter_files
+model_filename: sd-cnn_model_lineage_holdout.h5
+
+# Archived manifests from c080e37. Manifests beside the models take precedence.
+split_manifest_dir: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/interpretability/lineage_holdout_manifests
+
+# The lineage-holdout rifampicin runs used RIF_ccp_100.
+drug_input_overrides:
+  RIFAMPICIN:
+    metadata_path: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/model_training/pickle_files/RIF_ccp_100/geno_pheno_metadata.parquet
+    h5_path: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/model_training/pickle_files/RIF_ccp_100/geno_pheno_onehot.h5
+    X_sparse_path: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/model_training/pickle_files/RIF_ccp_100/RIF_X_sparse.npz
+
+WHO_VCF_mapped_dir: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/vcf_who_mapped_data
+output_dir: ../outputs
+
+# Match the random-split feature mapping, ranking, and k values.
+has_neg_strand: true
+k_values: [1, 5, 10]
+importance_fraction_threshold: 0.2
+features_below_threshold: 10
+
+# Use the random-split method to select one fixed explainer per drug. Each
+# lineage background is then selected from that model's training manifest,
+# deduplicated, made disjoint from the explainer, and capped at 160 samples.
+# Computation is batched to bound memory.
+shap_background_fraction: 0.2
+shap_max_background: 160
+shap_batch_size: 128
+random_seed: 42
+
+# Mean SHAP values and selected rankings are always saved. Full collapsed SHAP
+# matrices are optional because saving one for every lineage is very large.
+save_shap_values: false
