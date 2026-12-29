@@ -1,7 +1,6 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-# Define the parameter file
-parameter_file="interpretability/parameter_files/logreg_iters1000.txt"
-
-# Run the Python script, passing the config file as an argument
-python interpretability/run_interpret_logreg.py $parameter_file
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+parameter_file="${1:-$script_dir/interpretability/parameter_files/logreg_iters1000.txt}"
+exec "${PYTHON:-python}" "$script_dir/interpretability/run_interpret_logreg.py" "$parameter_file"

@@ -7,7 +7,6 @@ from tqdm import tqdm
 import matplotlib.pyplot as plt
 import pandas as pd
 import numpy as np
-from random import random
 import ipdb
 
 from sklearn.model_selection import train_test_split
@@ -15,8 +14,6 @@ from utils import create_output_dir
 # from mutation_level_interpret_log_reg import get_confident_mutation_hits
 from map_mar import get_confident_mutation_hits
 from parameters.locus_order import DRUG_TO_LOCI
-
-shap.initjs()
 
 def parse_arguments():
     """
@@ -217,7 +214,7 @@ def compute_shap_values_strat(
     shap_output_path,
     y=None,
     seed=42,
-    bg_frac=0.2,
+    bg_frac=0.1,
     max_bg=160,
 ):
     """
@@ -235,7 +232,7 @@ def compute_shap_values_strat(
         Labels for stratified sampling.
     seed : int, default=42
         Random seed for reproducibility.
-    bg_frac : float, default=0.2
+    bg_frac : float, default=0.1
         Fraction of samples to use as SHAP background.
     max_bg : int, default=160
         Maximum number of background samples.
@@ -243,6 +240,8 @@ def compute_shap_values_strat(
 
     print("\n=== Computing SHAP values ===")
 
+    if not 0 < bg_frac < 1:
+        raise ValueError("SHAP background fraction must be between zero and one")
     if y is None:
         raise ValueError("Stratification requires labels (y).")
 
@@ -342,71 +341,32 @@ def compute_shap_values_strat(
 
     
 
-def plot_shap_summary(shap_values, drug, plot_dir, filename="shap_summary_plot.png"):
-    """
-    Generate and display the SHAP summary bar plot.
-    """
-    print("Generating SHAP summary bar plot...")
-    shap_fig = shap.plots.bar(shap_values)
-
-    # Create the directory if it doesn't exist
+def plot_shap_summary(ranked, drug, plot_dir, filename="shap_summary_plot.png"):
+    """Plot the top ten maximum absolute SHAP scores."""
     output_plot_dir = os.path.join(plot_dir, drug)
     os.makedirs(output_plot_dir, exist_ok=True)
-    output_path = os.path.join(output_plot_dir, filename)
-
-    # Create the plot
-    plt.figure()
-    shap.plots.bar(shap_values, show=False)
-
-    # Save the figure
-    plt.savefig(output_path, bbox_inches='tight')
-    print(f"SHAP summary plot saved to: {output_path}")
-
-    plt.close()
+    top = ranked.head(10).iloc[::-1]
+    figure, axes = plt.subplots()
+    axes.barh(top["feature"], top["max_abs_shap"])
+    axes.set_xlabel("Maximum absolute SHAP score")
+    figure.savefig(os.path.join(output_plot_dir, filename), bbox_inches="tight")
+    plt.close(figure)
 
 
-def get_feature_contributions(importance_df, importance_pec_threshold=0.2, features_below_threshold=10):
-    shap_vals = importance_df["mean_abs_shap"].values
-    feature_index = importance_df.index.values
-
-    # Compute total importance once
-    total_importance = shap_vals.sum()
-
-    # Create a boolean mask for features exceeding the threshold
-    mask = (shap_vals / total_importance) > importance_pec_threshold
-
-    # 1) All features above threshold
-    important_features = feature_index[mask].tolist()
-
-    # 2) The top 10 from below threshold
-    below_threshold_features = feature_index[~mask]
-    ten_most_important_below_threshold = below_threshold_features[:features_below_threshold].tolist()
-
-    return important_features, ten_most_important_below_threshold
-
-def get_imp_features_by_summary(shap_values, genotype_columns, importance_pec_threshold=0.2):
-    """
-    Get the most important features by mean absolute SHAP value.
-    Returns a DataFrame with the feature importance values.
-    """
-    shap_values_df = pd.DataFrame(shap_values, columns=genotype_columns)
-    importance = np.abs(shap_values_df).mean(axis=0)
-    ordered_columns = importance.sort_values(ascending=False).index.tolist()
-    shap_values_df = shap_values_df[ordered_columns]
-
-    importance_df = (
-        pd.DataFrame(importance, columns=["mean_abs_shap"])
-        .sort_values("mean_abs_shap", ascending=False)
-    )
-    important_features, ten_most_important_below_threshold = get_feature_contributions(importance_df, importance_pec_threshold)
-
-    important_features = list(map(lambda x: x.strip("/"), important_features))
-    ten_most_important_below_threshold = list(map(lambda x: x.strip("/"), ten_most_important_below_threshold))
-
-    return important_features, ten_most_important_below_threshold
+def rank_features_by_max_shap(shap_values, genotype_columns):
+    ranked = pd.DataFrame({
+        "feature": [feature.strip("/") for feature in genotype_columns],
+        "max_abs_shap": np.abs(shap_values).max(axis=0),
+    }).sort_values("max_abs_shap", ascending=False, kind="stable")
+    ranked[["gene", "position"]] = ranked["feature"].str.rsplit("_", n=1, expand=True)
+    ranked["position"] = ranked["position"].astype(int)
+    return ranked
 
 
-def get_important_features(drug, genotype_sites_file, input_data_file, saved_model_path, plot_dir, shap_values_dir, dedup_dir=None):
+def get_important_features(
+    drug, genotype_sites_file, input_data_file, saved_model_path, plot_dir,
+    shap_values_dir, dedup_dir=None, background_frac=0.1, top_n_positions=100,
+):
     # Read genotype columns
     genotype_columns = read_genotypes(genotype_sites_file, drug)
     
@@ -427,22 +387,19 @@ def get_important_features(drug, genotype_sites_file, input_data_file, saved_mod
     # Load the pre-trained model
     classifier = load_model(saved_model_path, drug)
     
-    # Compute SHAP values on the background data
-    shap_values = compute_shap_for_drug(classifier, X_valid, shap_output_path=shap_values_dir, y=y_valid, background_frac=0.1)
-    
-    # Get important mutations by SHAP summary
-    important_features, ten_most_important_below_threshold = get_imp_features_by_summary(shap_values, genotype_columns)
+    shap_values = compute_shap_for_drug(
+        classifier, X_valid, shap_output_path=shap_values_dir, y=y_valid, background_frac=background_frac,
+    )
+    ranked = rank_features_by_max_shap(shap_values, genotype_columns)
+    ranked[["gene", "position", "max_abs_shap"]].to_csv(
+        os.path.join(shap_values_dir, "ranked_shap.csv"), index=False
+    )
+    ranked[["feature"]].head(top_n_positions).to_csv(
+        os.path.join(shap_values_dir, "selected_features.csv"), index=False
+    )
+    plot_shap_summary(ranked, drug, plot_dir)
+    return ranked["feature"].tolist()
 
-    # plot SHAP figures
-    # plot_shap_summary(shap_values, drug, plot_dir)
-
-    print(f"\nImportant features for drug {drug}:")
-    print(important_features)
-
-    print(f"\nTen most important features below threshold for drug {drug}:")
-    print(ten_most_important_below_threshold)
-
-    return important_features, ten_most_important_below_threshold
 
 def main():
     # 1) Parse command-line arguments
@@ -458,29 +415,31 @@ def main():
     genotype_sites_file = config["genotype_sites_file"]
     input_data_file = config["input_data_file"]
     output_dir = config["output_dir"]
-    shap_values_dir = config["shap_values_dir"]
+    shap_values_dir = os.path.join(config["shap_values_dir"], drug)
     WHO_VCF_mapped_dir = config["WHO_VCF_mapped_dir"]
     has_neg_strand = bool(config["has_neg_strand"])
     model_type = config["model_type"]
     plot_dir = config["plot_dir"]
     dedup_dir = config["dedup_dir"]
-    output_file_name = f"confident_mutation_hits_{drug}.csv"
+    top_n_positions = int(config.get("top_n_positions", 100))
+    if top_n_positions < 1:
+        raise ValueError("top_n_positions must be positive")
 
-    important_features, ten_most_important_below_threshold = get_important_features(drug, genotype_sites_file, input_data_file, saved_model_path, plot_dir, shap_values_dir, dedup_dir=dedup_dir)
-
+    ranked_features = get_important_features(
+        drug, genotype_sites_file, input_data_file, saved_model_path, plot_dir, shap_values_dir,
+        dedup_dir=dedup_dir,
+        background_frac=float(config.get("shap_background_fraction", 0.1)),
+        top_n_positions=top_n_positions,
+    )
     get_confident_mutation_hits(
-        WHO_VCF_mapped_dir, 
-        important_features, 
-        ten_most_important_below_threshold, 
+        WHO_VCF_mapped_dir,
+        ranked_features,
+        [],
         drug,
         model_type=model_type,
         has_neg_strand=has_neg_strand,
-        output_csv=f"{output_dir}/{output_file_name}"
+        output_csv=os.path.join(output_dir, f"map_mar_{drug}.csv"),
     )
-
-    print("Most important features for {drug}: ", important_features)
-    print("Most important below threshold features for {drug}: ", ten_most_important_below_threshold)
-
 
 
 if __name__ == "__main__":
