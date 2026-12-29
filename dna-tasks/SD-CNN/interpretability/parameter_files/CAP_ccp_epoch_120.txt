@@ -18,8 +18,10 @@ random_seed: 42           # reproducible random split
 # ----------------------------
 # Output paths specific to antibiotic
 # ----------------------------
-output_path: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/interpretability/output/CAP_ccp_120/CAP
-deduplicated_data_output_path: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/interpretability/output/CAP_ccp_120/CAP/dedup_geno_data
+output_path: ../random_split/output/CAPREOMYCIN
+deduplicated_data_output_path: ../random_split/output/CAPREOMYCIN/dedup_geno_data
+dedup_seed_path: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/interpretability/output/CAP_ccp_120/CAP/dedup_geno_data/full_dedup_indices.npy
+shap_background_fraction: 0.1
 
 threshold_file: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/model_training/pickle_files/CAP_ccp_120/CAP_thresholds.csv
 

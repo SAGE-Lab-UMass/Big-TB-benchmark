@@ -39,7 +39,7 @@ def create_output_dir(output_dir, drug):
     
     return output_path, saved_models_path
 
-def dedup_and_save_indices(X, y, data_name="full", out_dir="dedup_geno_data"):
+def dedup_and_save_indices(X, y, data_name="full", out_dir="dedup_geno_data", seed_path=None):
     """
     Deduplicate (X, y) pairs by hashing their bytes + labels.
     """
@@ -51,6 +51,12 @@ def dedup_and_save_indices(X, y, data_name="full", out_dir="dedup_geno_data"):
         uniq_indices = np.load(out_path)
         print(f"[{data_name}] Loaded cached dedup indices ({len(X)} → {len(uniq_indices)})")
         return uniq_indices
+
+    if seed_path is not None and os.path.isfile(seed_path):
+        uniq_indices = np.load(seed_path)
+        if len(uniq_indices) and uniq_indices.min() >= 0 and uniq_indices.max() < len(X):
+            np.save(out_path, uniq_indices)
+            return uniq_indices
 
     print(f"[{data_name}] Deduplicating {len(X)} samples ...")
 
@@ -90,6 +96,10 @@ def dedup_and_save_indices(X, y, data_name="full", out_dir="dedup_geno_data"):
 
 def correct_shap_value_shape(shap_values, feature_names, shap_output_path=None):
     # Collapse over base channels (axis=0 → A, T, G, C, -)
+    if isinstance(shap_values, (list, tuple)):
+        shap_values = np.stack(shap_values, axis=-1)
+    elif np.ndim(shap_values) == 4:
+        shap_values = np.asarray(shap_values)[..., None]
     shap_abs = np.abs(shap_values)        # shape: (samples, bases, positions, loci, drugs)
     # shap_mean = shap_abs.mean(axis=0)     # mean over samples → shape: (bases, positions, loci, drugs)
     shap_collapsed = shap_abs.sum(axis=1)  # sum over bases → shape: (samples, positions, loci, drugs)
@@ -163,43 +173,13 @@ def select_R_representative_samples(X_train, y_train, n_samples=100, min_per_dru
     selected_indices = np.array(selected_indices[:n_samples])
     return X_train[selected_indices]
 
-def compute_shap_for_drug(model, X, feature_names, shap_output_path, is_deep_model=False, y=None, background_frac=0.1):
-    # print(f"After deduplication, X shape: {X_dedup.shape}, y shape: {y_dedup.shape}")
-
-    # if y_dedup is not None:
-    #     valid_indices = np.where(y_dedup != -1)[0]
-    #     X_valid = X_dedup[valid_indices]
-    #     y_valid = y_dedup[valid_indices]
-    #     print(f"After filtering for valid labels, X shape: {X_valid.shape}, y shape: {y_valid.shape}")
-
-    # ---- new method of importance ----
-    # select 10% of training data as background
-    # and explain on full - background set 
-    bg_size_all = min(160, int(len(X) * background_frac))
-    ex_size_all = len(X) - bg_size_all
-
-    # shap_values = compute_shap_values(
-    #     model,
-    #     X,
-    #     feature_names,
-    #     shap_output_path,
-    #     background_size=bg_size_all,
-    #     explainer_size=ex_size_all,
-    #     is_deep_model=is_deep_model,
-    #     y=y,
-    # )
-
-    shap_values = compute_shap_values_strat(
-        model,
-        X,
-        feature_names,
-        shap_output_path,
-        is_deep_model=is_deep_model,
-        y=y,
-        seed=42,
+def compute_shap_for_drug(
+    model, X, feature_names, shap_output_path, is_deep_model=False, y=None, background_frac=0.1,
+):
+    return compute_shap_values_strat(
+        model, X, feature_names, shap_output_path,
+        is_deep_model=is_deep_model, y=y, seed=42, bg_frac=background_frac,
     )
-
-    return shap_values
 
 
 def compute_shap_values(model, X, feature_names, shap_output_path, background_size, explainer_size, is_deep_model=False, y=None):
@@ -271,6 +251,7 @@ def compute_shap_values_strat(
     is_deep_model=False,
     y=None,
     seed=42,
+    bg_frac=0.1,
 ):
     """
     Compute SHAP values using stratified selection of background and explainer samples.
@@ -278,6 +259,8 @@ def compute_shap_values_strat(
 
     print("\nComputing SHAP values...")
 
+    if not 0 < bg_frac < 1:
+        raise ValueError("SHAP background fraction must be between zero and one")
     if y is None:
         raise ValueError("Stratification requires labels (y).")
 
@@ -293,7 +276,6 @@ def compute_shap_values_strat(
     # =====================================================
     # Step 1 — Stratified background/explainer selection
     # =====================================================
-    bg_frac = 0.2
     max_bg = 160
     y = np.array(y).astype(int)
 
@@ -376,98 +358,23 @@ def compute_shap_values_strat(
     
 
 
-def get_imp_features_by_summary(shap_values, feature_names, drug_index=None, importance_pec_threshold=0.2, features_below_threshold=10):
-    """
-    Extract important features from SHAP values.
-
-    Args:
-        shap_values: SHAP values (can be Explanation or list from DeepExplainer)
-        feature_names: list of feature names
-        drug_index: index of drug (for multi-output models)
-        importance_pec_threshold: threshold (%) for considering features important
-        features_below_threshold: number of "almost important" features to return
-
-    Returns:
-        important_features, below_threshold_features, importance_df, ordered_columns
-    """
-    if drug_index is not None:
-        # CNN: shap_values is a list (samples x features x classes)
-        # Select SHAP for this drug only: shape: (samples, 11 * 10241, drugs)
-        shap_array = np.abs(shap_values[:, :, drug_index])
-    else:
-        # Logistic regression / linear: shap_values is a SHAP Explanation object
-        shap_array = np.abs(shap_values.values)  # shape: (samples, features)
-
-    importance = pd.Series(shap_array.mean(axis=0), index=feature_names)
-
-    importance_df = importance.to_frame("mean_abs_shap").sort_values("mean_abs_shap", ascending=False)
-
-    important_features, ten_most_important_below_threshold = get_feature_contributions(importance_df)
-
-    return important_features, ten_most_important_below_threshold
+def rank_features_by_max_shap(shap_values, feature_names, locus_lengths):
+    ranked = pd.DataFrame({
+        "feature": feature_names,
+        "max_abs_shap": np.abs(shap_values[:, :, 0]).max(axis=0),
+    }).sort_values("max_abs_shap", ascending=False, kind="stable")
+    ranked[["gene", "position"]] = ranked["feature"].str.rsplit("_", n=1, expand=True)
+    ranked["position"] = ranked["position"].astype(int)
+    return ranked.loc[ranked["position"] < ranked["gene"].map(locus_lengths)]
 
 
-def get_feature_contributions(importance_df, importance_pec_threshold=0.2, features_below_threshold=10):
-    shap_vals = importance_df["mean_abs_shap"].values
-    feature_index = importance_df.index.values
-
-    # Compute total importance once
-    total_importance = shap_vals.sum()
-
-    # Create a boolean mask for features exceeding the threshold
-    mask = (shap_vals / total_importance) > importance_pec_threshold
-
-    # 1) All features above threshold
-    important_features = feature_index[mask].tolist()
-
-    # 2) The top 10 from below threshold
-    below_threshold_features = feature_index[~mask]
-    ten_most_important_below_threshold = below_threshold_features[:features_below_threshold].tolist()
-
-    return important_features, ten_most_important_below_threshold
-
-
-def plot_shap_summary(shap_values, feature_names, output_dir, drug_name, drug_index=None):
-    """
-    Plot SHAP summary bar chart.
-
-    Args:
-        shap_values: SHAP values (Explanation or list)
-        feature_names: List of feature names
-        output_dir: Directory to save plot
-        drug_name: Name of the drug
-        drug_index: If provided, selects output for that drug
-    """
-    print(f"Plotting SHAP summary for {drug_name}...")
-
-    os.makedirs(output_dir, exist_ok=True)
-    plot_path = os.path.join(output_dir, f"shap_summary_{drug_name}.png")
-
-    print("Shape value shape passed:", shap_values.shape)
-
-    if drug_index is not None:
-        values = shap_values.mean(axis=0)[:, drug_index]
-        base_values = None
-        data = None
-    else:
-        values = shap_values.values
-        base_values = shap_values.base_values
-        data = shap_values.data
-
-    shap_exp = shap.Explanation(
-        values=values,
-        base_values=base_values,
-        data=data,
-        feature_names=feature_names
-    )
-
-    plt.figure()
-    shap.plots.bar(shap_exp, show=False)
-    plt.savefig(plot_path, bbox_inches='tight')
-    plt.close()
-
-    print(f"Saved SHAP plot to {plot_path}")
-
+def plot_shap_summary(ranked, output_dir, drug_name):
+    top = ranked.head(10).iloc[::-1]
+    figure, axes = plt.subplots()
+    axes.barh(top["feature"], top["max_abs_shap"])
+    axes.set_xlabel("Maximum absolute SHAP score")
+    figure.savefig(os.path.join(output_dir, f"shap_summary_{drug_name}.png"), bbox_inches="tight")
+    plt.close(figure)
 
 
 # import numpy as np

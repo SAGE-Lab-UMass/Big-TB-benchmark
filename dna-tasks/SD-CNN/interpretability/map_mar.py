@@ -97,7 +97,9 @@ def compute_r_at_k(predicted, relevant, k):
     # return hits / len(relevant) if relevant else 0.0
     return hits / len(relevant) if relevant else 0.0
 
-def compute_map_mar_for_directory(directory, important_features_ranked, drug, has_neg_strand=False):
+def compute_map_mar_for_directory(
+    directory, important_features_ranked, drug, has_neg_strand=False, relevant_output_csv=None,
+):
     # Step 1: Build relevant set (all features marked "R" across all files)
     relevant_set = set()
 
@@ -121,7 +123,9 @@ def compute_map_mar_for_directory(directory, important_features_ranked, drug, ha
             print(f"Error in file {file}: {e}")
             continue
 
-    export_relevant_set(relevant_set, f"/project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/interpretability/output/relevant_features_{drug}_new.csv")
+    if relevant_output_csv is None:
+        relevant_output_csv = f"/project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/interpretability/output/relevant_features_{drug}_new.csv"
+    export_relevant_set(relevant_set, relevant_output_csv)
 
     # Step 2: Compute MAP@k and MAR@k using the final relevant_set
     p_k_scores = {}
@@ -153,18 +157,23 @@ def get_confident_mutation_hits(
     drug,
     model_type="sd-cnn",
     has_neg_strand=False,
-    output_csv="confident_mutation_hits.csv"
+    output_csv=None
     ):
     # important_model_features = list(set(important_features).union(two_most_important_below_threshold))
     important_model_features = important_features + two_most_important_below_threshold
 
-    output_csv = f"/project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/interpretability/output/map_mar_{drug}_new.csv"
+    if output_csv is None:
+        output_csv = f"/project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/interpretability/output/map_mar_{drug}_new.csv"
+    relevant_output_csv = os.path.join(
+        os.path.dirname(output_csv) or ".", f"relevant_features_{drug}_new.csv"
+    )
 
     p, r, map, hits = compute_map_mar_for_directory(
         vcf_who_map_directory,
         important_model_features,
         drug,
-        has_neg_strand
+        has_neg_strand,
+        relevant_output_csv=relevant_output_csv,
     )
     
     save_map_mar_results(p, r, map, hits, output_csv)

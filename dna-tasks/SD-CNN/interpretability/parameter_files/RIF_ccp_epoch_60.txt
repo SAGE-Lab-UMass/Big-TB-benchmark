@@ -18,8 +18,10 @@ random_seed: 42           # reproducible random split
 # ----------------------------
 # Output paths specific to antibiotic
 # ----------------------------
-output_path: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/interpretability/output/RIF_ccp_60/RIF
-deduplicated_data_output_path: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/interpretability/output/RIF_ccp_60/RIF/dedup_geno_data
+output_path: ../random_split/output/RIFAMPICIN
+deduplicated_data_output_path: ../random_split/output/RIFAMPICIN/dedup_geno_data
+dedup_seed_path: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/interpretability/output/RIF_ccp_60/RIF/dedup_geno_data/full_dedup_indices.npy
+shap_background_fraction: 0.1
 
 threshold_file: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/SD-CNN/model_training/pickle_files/RIF_ccp_60/RIF_thresholds.csv
 

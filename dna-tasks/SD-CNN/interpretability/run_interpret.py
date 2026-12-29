@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import yaml
@@ -17,9 +18,6 @@ from tb_cnn_codebase import *
 from parameters.locus_order import locus_order, drugs, BASE_TO_COLUMN
 from map_mar import get_confident_mutation_hits
 from utils import *
-
-shap.initjs()
-
 
 def load_geno_pheno_dataset(config):
     parquet_file = config["metadata_path"]
@@ -45,7 +43,12 @@ def parse_arguments():
 
 def load_config(input_file):
     with open(input_file, "r") as f:
-        return yaml.safe_load(f)
+        config = yaml.safe_load(f)
+    config_dir = os.path.dirname(os.path.abspath(input_file))
+    for key in ("output_path", "deduplicated_data_output_path", "dedup_seed_path"):
+        if config.get(key) is not None:
+            config[key] = os.path.normpath(os.path.join(config_dir, config[key]))
+    return config
 
 def load_and_filter_data(config):
     print("\nloading and filtering data...")
@@ -57,11 +60,6 @@ def load_and_filter_data(config):
 
     # Assuming df_geno_pheno is your DataFrame
     # example_array = df_geno_pheno.loc[df_geno_pheno.first_valid_index(), "gid.fasta_one_hot"]
-
-    all_indices = df_geno_pheno.index
-    train_indices, test_indices = train_test_split(
-        all_indices, test_size=config["test_size"], random_state=config["random_seed"]
-    )
 
     print("\nloading sparse X matrix")
     # X_sparse = sparse.load_npz(config["pkl_file_sparse_train"])
@@ -111,7 +109,10 @@ def load_and_filter_data(config):
     df_geno_pheno_valid = df_geno_pheno[mask_valid].reset_index(drop=True)
     print(f"After filtering for valid labels, X shape: {X_valid.shape}, y shape: {y_valid.shape}")
 
-    full_indices = dedup_and_save_indices(X_valid, y_valid, data_name="full", out_dir=config["deduplicated_data_output_path"])
+    full_indices = dedup_and_save_indices(
+        X_valid, y_valid, out_dir=config["deduplicated_data_output_path"],
+        seed_path=config.get("dedup_seed_path"),
+    )
     X_dedup = X_valid[full_indices]
     y_dedup = y_valid[full_indices]
     df_geno_pheno_dedup = df_geno_pheno_valid.iloc[full_indices].reset_index(drop=True)
@@ -143,172 +144,94 @@ def get_cnn_model(input_shape, filter_size):
                     metrics=[masked_weighted_accuracy])
     return model
 
-def get_locus_name(col_name, locus_order):
-    for locus in locus_order:
-        if col_name.startswith(locus + ".fasta"):
-            return locus
-    raise ValueError(f"Locus not found in locus_order for column: {col_name}")
-
-def build_feature_names(df_geno_pheno, drug):
-    print("\nBuilding padded feature names...")
-    feature_names = []
-
-    # Step 1: Identify all one-hot columns and the longest gene length
-    # one_hot_columns = [col for col in df_geno_pheno.columns if col.endswith("_one_hot")]
-    # Step 1: Identify one-hot columns only for loci relevant to this drug
-    one_hot_columns = [
-        col for col in df_geno_pheno.columns
-        if col.endswith("_one_hot")
-        and any(col.startswith(f"{locus}") for locus in DRUG_TO_LOCI[drug])
+def build_feature_names(frame, drug):
+    """Build names in tensor order and record the unpadded locus lengths."""
+    available = [column for column in frame.columns if column.endswith("_one_hot")]
+    columns = [
+        column for locus in DRUG_TO_LOCI[drug] for column in available
+        if locus.lower() in column.lower()
     ]
-    print(f"One-hot columns for drug {drug}: {one_hot_columns}")
-
-    # order the columns based on the locus order as the genes were passed to the model in this order for training (IMP!)
-    one_hot_columns = sorted(
-        one_hot_columns,
-        key=lambda x: locus_order.index(get_locus_name(x, DRUG_TO_LOCI[drug]))
-    )
-    print(f"Ordered one-hot columns: {one_hot_columns}")
-
-    longest_gene_len = max(df_geno_pheno.iloc[0][col].shape[0] for col in one_hot_columns)
-    print(f"Longest gene length determined: {longest_gene_len}")
-
-    # Step 2: Build padded feature names
-    for col in one_hot_columns:
-        gene = col.replace("_one_hot", "").replace(".fasta", "")
-
-        print(f"Processing gene: {gene}")
-        for pos in range(longest_gene_len):
-            feature_names.append(f"{gene}_{pos}")
-
-    print(f"Longest gene length: {longest_gene_len}")
-    print(f"Total features: {len(feature_names)}")
-    return feature_names
+    locus_lengths = {
+        column.removesuffix("_one_hot").removesuffix(".fasta"): frame.iloc[0][column].shape[0]
+        for column in columns
+    }
+    longest = max(locus_lengths.values())
+    feature_names = [f"{gene}_{position}" for gene in locus_lengths for position in range(longest)]
+    return feature_names, locus_lengths
 
 
 def run_cnn_with_shap(config):
     drug = config["drug"]
+    background_fraction = float(config.get("shap_background_fraction", 0.1))
+    top_n_positions = int(config.get("top_n_positions", 100))
+    if not 0 < background_fraction < 1 or top_n_positions < 1:
+        raise ValueError("Use a background fraction between zero and one and a positive top_n_positions")
 
-    # Load full data
     X, y, df_geno_pheno = load_and_filter_data(config)
     print(f"Data loaded. X shape: {X.shape}, y shape: {y.shape}")
-    feature_names = build_feature_names(df_geno_pheno, drug)
-
-    print("Done building feature names.")
-
-    # Load the model
-    saved_model_path = config['saved_model_path']
-    if os.path.isfile(saved_model_path):
-        print("\nLoading model...")
-        try:
-            model = models.load_model(saved_model_path, custom_objects={
-                'masked_weighted_accuracy': masked_weighted_accuracy,
-                'masked_multi_weighted_bce': masked_multi_weighted_bce
-            })
-        except Exception as e:
-            raise RuntimeError(f"Failed to load model from {saved_model_path}: {e}")
-    else:
-        raise FileNotFoundError(f"Model directory not found: {saved_model_path}")
-    print("Model loaded successfully.")
-
-
-    # Optionally predict on entire data (debugging / inspection)
-    # y_pred = model.predict(X_train)
-    # print("Prediction complete. Now computing SHAP values...")
-
-
-    # Compute SHAP values
-
-    # Ensure the "shap_values" subfolder exists inside the configured output path
+    feature_names, locus_lengths = build_feature_names(df_geno_pheno, drug)
     shap_output_dir = os.path.join(config["output_path"], "shap_values")
     os.makedirs(shap_output_dir, exist_ok=True)
-
-    # if shap values already computed, load them
-    shap_values_file = os.path.join(shap_output_dir, f"shap_values_{drug}.npy")
-    if os.path.isfile(shap_values_file):
-        print(f"Loading existing SHAP values from {shap_values_file}...")
-        shap_values = np.load(shap_values_file)
-        print("SHAP values loaded successfully.")
+    shap_values_path = os.path.join(shap_output_dir, f"shap_values_{drug}.npy")
+    metadata_path = os.path.join(shap_output_dir, "cache_metadata.json")
+    model_path = config["saved_model_path"]
+    signature = {
+        "background_fraction": background_fraction,
+        "model_path": os.path.abspath(model_path),
+        "model_mtime_ns": os.stat(model_path).st_mtime_ns,
+        "input_files": {
+            os.path.abspath(config[key]): os.stat(config[key]).st_mtime_ns
+            for key in ("metadata_path", "X_sparse_path")
+        },
+        "input_shape": list(X.shape),
+        "locus_lengths": locus_lengths,
+    }
+    cached_signature = None
+    if os.path.isfile(metadata_path):
+        with open(metadata_path, encoding="utf-8") as handle:
+            cached_signature = json.load(handle)
+    if cached_signature == signature and os.path.isfile(shap_values_path):
+        shap_values = np.load(shap_values_path)
     else:
-        print(f"Computing SHAP values for {drug}...")
-        shap_values = compute_shap_for_drug(model, X, feature_names, shap_output_dir, is_deep_model=True, y=y)
-        # shap_values = compute_shap_values(model, X_train, feature_names, dedup_data_path, is_deep_model=True, y_train=y_train)
-        print("SHAP values shape:", shap_values.shape)
-        
-        # save shap values for future use
-        shap_values_file = os.path.join(shap_output_dir, f"shap_values_{drug}.npy")
-        np.save(shap_values_file, shap_values)
-        print(f"SHAP values saved to {shap_values_file}")
+        model = models.load_model(
+            model_path, custom_objects={
+                "masked_weighted_accuracy": masked_weighted_accuracy,
+                "masked_multi_weighted_bce": masked_multi_weighted_bce,
+            }, compile=False,
+        )
+        shap_values = compute_shap_for_drug(
+            model, X, feature_names, shap_output_dir,
+            is_deep_model=True, y=y, background_frac=background_fraction,
+        )
+        np.save(shap_values_path, shap_values)
+        with open(metadata_path, "w", encoding="utf-8") as handle:
+            json.dump(signature, handle, indent=2)
 
-    # Analyze SHAP for each drug
-    summary_rows = []
-
-    imp_feats, below_thresh_feats = get_imp_features_by_summary(
-        shap_values, feature_names, drug_index=0)
-
-    plot_shap_summary(shap_values, feature_names, config["output_path"], drug, drug_index=0)
-
-    print(f"\nImportant features for {drug}: {imp_feats}")
-    print(f"Top features below threshold for {drug}: {below_thresh_feats}")
-
-    summary_rows.append({
-        "Drug": drug,
-        "Important_features": ", ".join(imp_feats),
-        "Below_threshold_features": ", ".join(below_thresh_feats)
-    })
-
-    # Save and return summary
-    imp_feature_summary_df = pd.DataFrame(summary_rows)
-    return imp_feature_summary_df
+    ranked = rank_features_by_max_shap(shap_values, feature_names, locus_lengths)
+    ranked[["gene", "position", "max_abs_shap"]].to_csv(
+        os.path.join(shap_output_dir, "ranked_shap.csv"), index=False
+    )
+    ranked[["feature"]].head(top_n_positions).to_csv(
+        os.path.join(shap_output_dir, "selected_features.csv"), index=False
+    )
+    plot_shap_summary(ranked, config["output_path"], drug)
+    return ranked["feature"].tolist()
 
 
 def main():
-    input_file = parse_arguments()
-    config = load_config(input_file)
-    output_dir = config['output_path']
-    has_neg_strand = bool(config["has_neg_strand"])
-    vcf_who_map_dir = config["WHO_VCF_mapped_dir"]
-    model_type = config["model_type"]
-
-    imp_feature_summary_df = run_cnn_with_shap(config)
-    # ipdb.set_trace()
-
+    config = load_config(parse_arguments())
     drug = config["drug"]
-    # top_important_features = imp_feature_summary_df["Important_features"].split(", ")
-    top_important_features = imp_feature_summary_df["Important_features"].str.split(", ").sum()
-    # two_most_important_below_threshold = imp_feature_summary_df["Below_threshold_features"].split(", ")
-    ten_most_important_below_threshold = imp_feature_summary_df["Below_threshold_features"].str.split(", ").sum()
-
-    important_features = top_important_features + ten_most_important_below_threshold
-    print(f"Important features for {drug}: {important_features}")
-
-    # get_confident_mutation_hits(
-    #     vcf_who_map_dir, 
-    #     important_features, 
-    #     drug,
-    #     output_path=output_dir,
-    #     output_file_name=f"causal_variant_map_mar_{drug}.csv",
-    #     embed_type="one_hot",
-    #     has_neg_strand=has_neg_strand,
-    # )
-
-    
-    # important_features, ten_most_important_below_threshold = get_important_features(drug, genotype_sites_file, input_data_file, saved_model_path, plot_dir)
-
+    ranked_features = run_cnn_with_shap(config)
     get_confident_mutation_hits(
-        vcf_who_map_dir, 
-        important_features, 
-        ten_most_important_below_threshold, 
+        config["WHO_VCF_mapped_dir"],
+        ranked_features,
+        [],
         drug,
-        model_type=model_type,
-        has_neg_strand=has_neg_strand,
-        output_csv=f"{output_dir}/causal_variant_map_mar_{drug}.csv"
+        model_type=config["model_type"],
+        has_neg_strand=bool(config["has_neg_strand"]),
+        output_csv=os.path.join(config["output_path"], "map_mar", f"map_mar_{drug}.csv"),
     )
-
-    # print("Most important features for {drug}: ", important_features)
-    # print("Most important below threshold features for {drug}: ", ten_most_important_below_threshold)
 
 
 if __name__ == "__main__":
     main()
-
