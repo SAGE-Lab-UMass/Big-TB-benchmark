@@ -33,6 +33,10 @@ def load_config(input_file):
     print("Input file:", input_file)
     with open(input_file, "r") as f:
         config = yaml.safe_load(f)
+    config_dir = os.path.dirname(os.path.abspath(input_file))
+    for key in ("output_dir", "plot_dir", "dedup_dir", "shap_values_dir", "dedup_seed_path"):
+        if config.get(key) is not None:
+            config[key] = os.path.normpath(os.path.join(config_dir, config[key]))
     print(config)
     print("\n")
     return config
@@ -72,7 +76,7 @@ def load_input_data(input_data_file):
     return input_data_df
 
 
-def dedup_and_save_indices(X, y, data_name="full", out_dir="dedup_geno_data"):
+def dedup_and_save_indices(X, y, data_name="full", out_dir="dedup_geno_data", seed_path=None):
     """
     Deduplicate (X, y) pairs by hashing their bytes + labels.
 
@@ -87,6 +91,12 @@ def dedup_and_save_indices(X, y, data_name="full", out_dir="dedup_geno_data"):
     if os.path.exists(out_path):
         uniq_indices = np.load(out_path)
         print(f"[{data_name}] Loaded cached dedup indices ({len(X)} → {len(uniq_indices)})")
+        return uniq_indices
+
+    if seed_path is not None and os.path.isfile(seed_path):
+        uniq_indices = np.load(seed_path)
+        np.save(out_path, uniq_indices)
+        print(f"[{data_name}] Seeded dedup indices from {seed_path}")
         return uniq_indices
 
     print(f"[{data_name}] Deduplicating {len(X)} samples ...")
@@ -365,7 +375,7 @@ def rank_features_by_max_shap(shap_values, genotype_columns):
 
 def get_important_features(
     drug, genotype_sites_file, input_data_file, saved_model_path, plot_dir,
-    shap_values_dir, dedup_dir=None, background_frac=0.1, top_n_positions=100,
+    shap_values_dir, dedup_dir=None, background_frac=0.1, top_n_positions=100, dedup_seed_path=None,
 ):
     # Read genotype columns
     genotype_columns = read_genotypes(genotype_sites_file, drug)
@@ -376,7 +386,7 @@ def get_important_features(
     X = input_data_df[genotype_columns]
     y = input_data_df[drug]
 
-    full_indices = dedup_and_save_indices(X, y, data_name="full", out_dir=dedup_dir)
+    full_indices = dedup_and_save_indices(X, y, data_name="full", out_dir=dedup_dir, seed_path=dedup_seed_path)
     X_dedup = X.iloc[full_indices]
     y_dedup = y.iloc[full_indices]
     df_geno_pheno_dedup = input_data_df.iloc[full_indices].reset_index(drop=True)
@@ -428,6 +438,7 @@ def main():
     ranked_features = get_important_features(
         drug, genotype_sites_file, input_data_file, saved_model_path, plot_dir, shap_values_dir,
         dedup_dir=dedup_dir,
+        dedup_seed_path=config.get("dedup_seed_path"),
         background_frac=float(config.get("shap_background_fraction", 0.1)),
         top_n_positions=top_n_positions,
     )
