@@ -2,15 +2,15 @@
 
 drug: LEVOFLOXACIN # capital is necessary since the master pheno table has it in capitals
 model_dir: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/Regression_l2/training_output/updated_results_logreg_1000
-output_dir: ../output/map_mar
+output_dir: ../random_split/output/map_mar
 # WHO_label_file: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/make_vcf-who_map/vcf_who_mapping/outputs/isolate_level_mapping.csv
 WHO_label_file: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/make_vcf-who_map/outputs/isolate_level_mapping.csv
 WHO_VCF_mapped_dir: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/vcf_who_mapped_data
-plot_dir: ../output/shap_plots
-dedup_dir: ../output/dedup_geno_data
+plot_dir: ../random_split/output/shap_plots
+dedup_dir: ../random_split/output/dedup_geno_data
 # Seed the worktree cache from the original indices to retain the same input pool.
 dedup_seed_path: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/Regression_l2/interpretability/interpretability_output/dedup_geno_data/full_dedup_indices.npy
-shap_values_dir: ../output/shap_values
+shap_values_dir: ../random_split/output/shap_values
 shap_background_fraction: 0.1
 top_n_positions: 100
 
