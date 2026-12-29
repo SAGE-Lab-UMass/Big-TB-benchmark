@@ -47,3 +47,9 @@ dna-tasks/Evo2/sbatch_embed_gen_logs/
 # Local Evo2 cluster/runtime profile. Commit only the example profile.
 dna-tasks/Evo2/.evo2-site.env
 dna-tasks/Evo2/site.env.example
+
+# Interpretability run outputs (Regression and SD-CNN, lineage-aware and random split)
+dna-tasks/Regression/interpretability/lineage_aware_split/outputs/
+dna-tasks/Regression/interpretability/random_split/
+dna-tasks/SD-CNN/interpretability/lineage_aware_split/outputs/
+dna-tasks/SD-CNN/interpretability/random_split/
