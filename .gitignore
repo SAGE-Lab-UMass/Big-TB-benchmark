@@ -53,3 +53,6 @@ dna-tasks/Regression/interpretability/lineage_aware_split/outputs/
 dna-tasks/Regression/interpretability/random_split/
 dna-tasks/SD-CNN/interpretability/lineage_aware_split/outputs/
 dna-tasks/SD-CNN/interpretability/random_split/
+
+# Local helper that builds the combined ranked_shap summaries
+dna-tasks/results/make_ranked_shap_summary.py
