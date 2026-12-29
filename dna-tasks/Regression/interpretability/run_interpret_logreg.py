@@ -189,14 +189,8 @@ def compute_shap_values(classifier, X):
     return shap_values
 
 def compute_shap_for_drug(model, X, shap_output_path, y=None, background_frac=0.1):
-    # ---- new method of importance ----
-    # select 10% of training data as background
-    # and explain on full - background set 
-    bg_size_all = min(160, int(len(X) * background_frac))
-    ex_size_all = len(X) - bg_size_all
-
     print("Computing SHAP values...")
-    print("X background shape for SHAP computation:", X.shape)
+    print("SHAP sample pool shape:", X.shape)
 
     shap_values = compute_shap_values_strat(
         model,
@@ -204,6 +198,7 @@ def compute_shap_for_drug(model, X, shap_output_path, y=None, background_frac=0.
         shap_output_path,
         y=y,
         seed=42,
+        bg_frac=background_frac,
     )
 
     return shap_values
