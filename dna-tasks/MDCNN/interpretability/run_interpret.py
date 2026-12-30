@@ -1,40 +1,25 @@
 import os
 import sys
 import yaml
-import joblib
-import shap
-import sparse
 import numpy as np
+import shap
 import pandas as pd
-import matplotlib.pyplot as plt
 import tensorflow as tf
-from datetime import datetime
-from sklearn.model_selection import train_test_split, KFold
 from tensorflow.keras import layers, models
 from tensorflow.keras.optimizers import Adam
 
-from tb_cnn_codebase import *
+from tb_cnn_codebase import (
+    create_X,
+    get_one_hot,
+    masked_multi_weighted_bce,
+    masked_weighted_accuracy,
+    rs_encoding_to_numeric,
+)
 from parameters.locus_order import locus_order, drugs, BASE_TO_COLUMN
 from map_mar import get_confident_mutation_hits
-from utils import *
+from utils import compute_shap_values, get_imp_features_by_summary, plot_shap_summary
 
 shap.initjs()
-
-
-def load_geno_pheno_dataset(config):
-    parquet_file = config["metadata_path"]
-    h5_file = config["h5_path"]
-    if os.path.isfile(parquet_file) and os.path.isfile(h5_file):
-        print("genotype-phenotype df files already exist, proceeding with modeling")
-    else:
-        print("creating genotype-phenotype df dataset")
-        make_geno_pheno_dataset(config)
-        print("done!\n")
-
-    print("loading combined genotype-phenotype data")
-    df_geno_pheno = load_combined_geno_pheno(config)
-
-    return df_geno_pheno
 
 
 def parse_arguments():
@@ -47,40 +32,30 @@ def load_config(input_file):
         return yaml.safe_load(f)
 
 def load_and_filter_data(config):
-    print("\nloading and filtering data...")
-    print("loading pkl geno-pheno file")
-    # df_geno_pheno = pd.read_pickle(config["pkl_file"]).reset_index(drop=True)
+    """Build the shared SHAP pool from all isolates with a drug label."""
+    locus_columns = [f"{locus}.fasta" for locus in locus_order]
+    frame = pd.read_parquet(
+        config["metadata_path"], columns=locus_columns + drugs
+    ).reset_index(drop=True)
+    phenotypes, _ = rs_encoding_to_numeric(frame, drugs)
+    phenotypes = phenotypes.astype(int)
 
-    df_geno_pheno = load_geno_pheno_dataset(config)
-    print("Columns in df_geno_pheno: ", df_geno_pheno.columns)
+    labeled = phenotypes.ne(-1).any(axis=1)
+    genotypes = frame.loc[labeled, locus_columns]
+    phenotypes = phenotypes.loc[labeled]
+    if genotypes.empty:
+        raise ValueError("The MD-CNN SHAP dataset contains no labeled isolates")
+    if genotypes.isna().any().any():
+        raise ValueError("The MD-CNN SHAP dataset is missing sequences for labeled isolates")
 
-    # Assuming df_geno_pheno is your DataFrame
-    # example_array = df_geno_pheno.loc[df_geno_pheno.first_valid_index(), "gid.fasta_one_hot"]
-
-    all_indices = df_geno_pheno.index
-    train_indices, _ = train_test_split(all_indices, test_size=0.2, random_state=42)
-    train_df = df_geno_pheno.loc[train_indices]
-
-    print("\nloading sparse train")
-    # X_sparse = sparse.load_npz(config["pkl_file_sparse_train"])
-
-    # joblib.dump(X_sparse, "X_sparse.joblib")
-    # ipdb.set_trace()
-    X_sparse = joblib.load("X_sparse.joblib")
-
-    print("\nencoding data")
-    y_df, y_array = rs_encoding_to_numeric(train_df, drugs)
-    y_matrix = y_df[drugs].values.astype(int)
-    print("Done encoding data")
-
-    # print("\nloading alpha file")
-    # alpha_matrix = load_alpha_matrix(config["alpha_file"], y_array, df_geno_pheno)
-    # print("Done loading alpha file")
-
-    # Filter isolates with any resistance annotation
-    idx = np.where(y_matrix.sum(axis=1) != -len(drugs))
-    
-    return X_sparse[idx].todense(), y_matrix[idx], df_geno_pheno
+    # The model encodes all unrecognized bases as zeros. Treat them as equal
+    # when comparing genotypes, and preserve differences in any drug label.
+    genotypes = genotypes.apply(
+        lambda column: column.str.replace(r"[^ACTG-]", "N", regex=True)
+    )
+    unique = ~pd.concat([genotypes, phenotypes], axis=1).duplicated()
+    print(f"MD-CNN SHAP pool: {int(unique.sum())} unique rows from {len(genotypes)} labeled isolates")
+    return genotypes.loc[unique].reset_index(drop=True), phenotypes.loc[unique].to_numpy()
 
 def get_cnn_model(input_shape, filter_size):
     kernel_size = len(BASE_TO_COLUMN)
@@ -100,48 +75,47 @@ def get_cnn_model(input_shape, filter_size):
     model.compile(optimizer=Adam(np.exp(-9)), loss=masked_multi_weighted_bce, metrics=[masked_weighted_accuracy])
     return model
 
-def get_locus_name(col_name, locus_order):
-    for locus in locus_order:
-        if col_name.startswith(locus + ".fasta"):
-            return locus
-    raise ValueError(f"Locus not found in locus_order for column: {col_name}")
+def build_feature_names(genotypes):
+    longest_gene_len = max(map(len, genotypes.iloc[0]))
+    return [f"{locus}_{pos}" for locus in locus_order for pos in range(longest_gene_len)]
 
-def build_feature_names(df_geno_pheno):
-    print("\nBuilding padded feature names...")
-    feature_names = []
 
-    # Step 1: Identify all one-hot columns and the longest gene length
-    one_hot_columns = [col for col in df_geno_pheno.columns if col.endswith("_one_hot")]
+def encode_model_inputs(genotypes):
+    one_hot = genotypes.reset_index(drop=True).apply(lambda column: column.map(get_one_hot))
+    return create_X(one_hot.add_suffix("_one_hot"))
 
-    # order the columns based on the locus order as the genes were passed to the model in this order (IMP!)
-    one_hot_columns = sorted(
-        one_hot_columns,
-        key=lambda x: locus_order.index(get_locus_name(x, locus_order))
-    )
 
-    longest_gene_len = max(df_geno_pheno.iloc[0][col].shape[0] for col in one_hot_columns)
+def save_ranked_shap(shap_values, genotypes, output_path):
+    """Write shap_values/<DRUG>/ranked_shap.csv: every real (non-padding) position ranked by max |SHAP|.
 
-    # Step 2: Build padded feature names
-    for col in one_hot_columns:
-        gene = col.replace("_one_hot", "").replace(".fasta", "")
-        # if gene == "ethA":
-        #     gene = "ethAR"
-        # if gene == "ethR":
-        #     continue
-
-        print(f"Processing gene: {gene}")
-        for pos in range(longest_gene_len):
-            feature_names.append(f"{gene}_{pos}")
-
-    print(f"Longest gene length: {longest_gene_len}")
-    print(f"Total features: {len(feature_names)}")
-    return feature_names
+    shap_values is (samples, loci * longest_gene_len, drugs), already |SHAP| summed over bases;
+    feature index = locus_index * longest_gene_len + position (see build_feature_names).
+    """
+    longest = max(map(len, genotypes.iloc[0]))
+    maximum = np.asarray(shap_values).max(axis=0)
+    mean = np.asarray(shap_values).mean(axis=0)
+    for i, drug in enumerate(drugs):
+        frames = []
+        for j, locus in enumerate(locus_order):
+            length = int(genotypes[f"{locus}.fasta"].str.len().max())
+            sl = slice(j * longest, j * longest + length)
+            frames.append(pd.DataFrame({
+                "gene": locus,
+                "position": np.arange(length),
+                "max_abs_shap": maximum[sl, i],
+                "mean_abs_shap": mean[sl, i],
+            }))
+        ranked = pd.concat(frames, ignore_index=True).sort_values(
+            "max_abs_shap", ascending=False, kind="stable")
+        drug_dir = os.path.join(output_path, "shap_values", drug)
+        os.makedirs(drug_dir, exist_ok=True)
+        ranked.to_csv(os.path.join(drug_dir, "ranked_shap.csv"), index=False)
+        print(f"Saved ranked SHAP for {drug}: {len(ranked)} positions", flush=True)
 
 
 def run_cnn_with_shap(config):
-    # Load full data
-    X_train, y_train, df_geno_pheno = load_and_filter_data(config)
-    feature_names = build_feature_names(df_geno_pheno)
+    genotypes, phenotypes = load_and_filter_data(config)
+    feature_names = build_feature_names(genotypes)
 
     print("Done building feature names.")
 
@@ -167,8 +141,20 @@ def run_cnn_with_shap(config):
 
 
     # Compute SHAP values
-    shap_values = compute_shap_values(model, X_train, feature_names, is_deep_model=True, y_train=y_train)
+    shap_values = compute_shap_values(
+        model,
+        genotypes,
+        feature_names,
+        is_deep_model=True,
+        y_train=phenotypes,
+        encode_samples=lambda indices: encode_model_inputs(genotypes.iloc[indices]),
+        background_fraction=float(config.get("shap_background_fraction", 0.1)),
+        max_background=int(config.get("shap_max_background", 160)),
+        max_explain=int(config.get("shap_max_explain", 360)),
+        seed=int(config.get("random_seed", 42)),
+    )
     print("SHAP values shape:", shap_values.shape)
+    save_ranked_shap(shap_values, genotypes, config["output_path"])
 
     # Analyze SHAP for each drug
     summary_rows = []

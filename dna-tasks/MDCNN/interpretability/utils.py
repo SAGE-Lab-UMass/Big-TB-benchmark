@@ -93,72 +93,106 @@ def select_representative_samples(X, n_samples=30):
     return X[indices]
 
 
-def select_R_representative_samples(X_train, y_train, n_samples=100, min_per_drug=7, random_state=42):
-    """
-    Selects representative samples for SHAP:
-    - At least `min_per_drug` samples per drug where the label is 1.
-    - Each sample must have at least one positive label.
-    - Total number of samples = n_samples
+def _sample_by_drug_phenotype(labels, size, rng, *, preserve_remaining=False):
+    """Randomly sample while approximating per-drug phenotype proportions."""
+    if size == len(labels):
+        return np.arange(size)
 
-    Args:
-        X_train (np.ndarray): Input features, shape (N, ...)
-        y_train (np.ndarray): Binary labels, shape (N, D)
-        n_samples (int): Total number of samples to return
-        min_per_drug (int): Minimum number of samples with 1 for each drug
-        random_state (int): Random seed
+    # A row can contribute to multiple drugs. Missing labels contribute to neither class.
+    strata = np.concatenate((labels == 0, labels == 1), axis=1)
+    available_counts = strata.sum(axis=0)
+    target_counts = np.maximum(available_counts * (size / len(labels)), available_counts > 0)
+    weights = 1 / np.sqrt(np.maximum(target_counts, 1))
+    selected_counts = np.zeros_like(available_counts)
+    available = np.ones(len(labels), dtype=bool)
+    selected = np.empty(size, dtype=int)
 
-    Returns:
-        np.ndarray: X_subset of shape (n_samples, ...)
-    """
-    np.random.seed(random_state)
+    for slot in range(size):
+        eligible = available
+        if preserve_remaining:
+            # Leave an example for the explainer when a drug/phenotype has more than one.
+            last_examples = (available_counts - selected_counts == 1) & (available_counts > 1)
+            reservable = available & ~strata[:, last_examples].any(axis=1)
+            if reservable.any():
+                eligible = reservable
 
-    selected_indices = set()
-    num_drugs = y_train.shape[1]
+        uncovered = (selected_counts == 0) & (available_counts > 0)
+        coverage = strata[:, uncovered].sum(axis=1)
+        candidates = np.flatnonzero(eligible & (coverage == coverage[eligible].max()))
 
-    for drug_idx in range(num_drugs):
-        positive_indices = np.where(y_train[:, drug_idx] == 1)[0]
-        if len(positive_indices) < min_per_drug:
-            raise ValueError(f"Not enough positive samples for drug {drug_idx}: only {len(positive_indices)} found.")
-        chosen = np.random.choice(positive_indices, size=min_per_drug, replace=False)
-        selected_indices.update(chosen)
+        # Follow the target proportions as the cohort grows. Allow a small
+        # difference in balance so the random draw includes near-equivalent rows.
+        partial_targets = target_counts * ((slot + 1) / size)
+        gain = (2 * (partial_targets - selected_counts) - 1) * weights
+        scores = np.einsum("ij,j->i", strata[candidates], gain)
+        choice = rng.choice(candidates[scores >= scores.max() - 0.5])
+        selected[slot] = choice
+        available[choice] = False
+        selected_counts += strata[choice]
 
-    selected_indices = list(selected_indices)
-
-    # Filter to only samples with at least one label = 1
-    valid_indices = np.where(y_train.sum(axis=1) > 0)[0]
-    remaining_pool = list(set(valid_indices) - set(selected_indices))
-
-    # Fill up to n_samples
-    remaining_needed = n_samples - len(selected_indices)
-    if remaining_needed > 0:
-        extra_indices = np.random.choice(remaining_pool, size=remaining_needed, replace=False)
-        selected_indices.extend(extra_indices)
-
-    # Final selection
-    selected_indices = np.array(selected_indices[:n_samples])
-    return X_train[selected_indices]
+    return selected
 
 
+def select_shap_cohorts(
+    labels, *, background_fraction=0.1, max_background=160, max_explain=360, seed=42,
+):
+    """Select disjoint multi-drug background and explanation cohorts."""
+    labels = np.asarray(labels)
+    if labels.ndim != 2 or len(labels) < 2:
+        raise ValueError("SHAP sampling needs at least two rows of multi-drug labels")
+    if not 0 < background_fraction < 1 or min(max_background, max_explain) < 1:
+        raise ValueError("Use a SHAP background fraction between zero and one and positive caps")
 
-def compute_shap_values(model, X_train, feature_names, is_deep_model=False, y_train=None):
+    rng = np.random.default_rng(seed)
+    requested_background = max(1, int(len(labels) * background_fraction))
+    background_size = min(max_background, len(labels) - 1, requested_background)
+    background = _sample_by_drug_phenotype(labels, background_size, rng, preserve_remaining=True)
+    remaining_mask = np.ones(len(labels), dtype=bool)
+    remaining_mask[background] = False
+    remaining = np.flatnonzero(remaining_mask)
+    explain_size = min(max_explain, len(remaining))
+    explained = _sample_by_drug_phenotype(labels[remaining], explain_size, rng)
+    return background, remaining[explained]
+
+
+
+def compute_shap_values(
+    model, X_train, feature_names, is_deep_model=False, y_train=None, *,
+    encode_samples=None, background_fraction=0.1, max_background=160, max_explain=360, seed=42,
+):
     """
     Compute SHAP values using the provided model and training data.
-    Uses DeepExplainer/GradientExplainer for deep models, and Tree/Linear for others.
+    For deep models, encode_samples can build tensors from selected pool indices.
     """
     print("\nComputing SHAP values...")
 
-    print("y_train shape:", y_train.shape)
-
-
     if is_deep_model:
-        if len(X_train.shape) != 4:
+        if encode_samples is None and len(X_train.shape) != 4:
             raise ValueError(f"X_train must be 4D (batch, height, width, channels), got {X_train.shape}")
 
-        # TODO: Choose this as a representative set too
-        X_explain = X_train[np.random.choice(X_train.shape[0], size=min(70, X_train.shape[0]), replace=False)]
-        
-        # X_background = select_representative_samples(X_train, n_samples=100)
-        X_background = select_R_representative_samples(X_train, y_train, n_samples=100)
+        labels = np.asarray(y_train)
+        background_indices, explanation_indices = select_shap_cohorts(
+            labels,
+            background_fraction=background_fraction,
+            max_background=max_background,
+            max_explain=max_explain,
+            seed=seed,
+        )
+        print(
+            f"SHAP sampling selected {len(background_indices)} background and "
+            f"{len(explanation_indices)} explained isolates from {len(labels)}"
+        )
+        for drug, background_labels, explained_labels in zip(
+            drugs, labels[background_indices].T, labels[explanation_indices].T
+        ):
+            print(
+                f"{drug} background R={(background_labels == 0).sum()} "
+                f"S={(background_labels == 1).sum()} | explained R={(explained_labels == 0).sum()} "
+                f"S={(explained_labels == 1).sum()}"
+            )
+        take_samples = X_train.__getitem__ if encode_samples is None else encode_samples
+        X_explain = take_samples(explanation_indices)
+        X_background = take_samples(background_indices)
         print(f"Subset of data created with shape: {X_background.shape}")
         print(f"Background data created")
 

@@ -27,5 +27,11 @@ has_neg_strand: False
 # Type of model
 model_type: mtb-cnn
 
-metadata_path: interpretability/pickle_files/geno_pheno_metadata.parquet
-h5_path: interpretability/pickle_files/geno_onehot.h5
+# Full aligned sequences and phenotypes used to build the SHAP sampling pool.
+metadata_path: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/benchmarking/MTB-CNN/interpretability/pickle_files/geno_pheno_metadata.parquet
+
+# Stratify both shared SHAP cohorts by drug and resistance phenotype.
+shap_background_fraction: 0.1
+shap_max_background: 160
+shap_max_explain: 360
+random_seed: 42

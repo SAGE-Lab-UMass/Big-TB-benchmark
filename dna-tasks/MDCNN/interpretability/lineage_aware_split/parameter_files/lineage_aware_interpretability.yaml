@@ -1,0 +1,14 @@
+# The existing training config supplies the data, split manifests and checkpoints.
+training_config: /project/pi_annagreen_umass_edu/saishradha/Data-Curation-for-MTB/dna-tasks/MDCNN/model_training/lineage_aware_data_split/params_lineage_holdout.yaml
+output_dir: ../outputs
+heldout_lineages: [1, 2, 3, 4]
+WHO_VCF_mapped_dir: /project/pi_annagreen_umass_edu/saishradha/project_data_curation/vcf_who_mapped_data
+has_neg_strand: true
+
+random_seed: 42
+shap_background_fraction: 0.1
+shap_max_background: 160
+shap_max_explain: 360
+shap_batch_size: 8
+top_n_positions: 100
+k_values: [1, 5, 10]
